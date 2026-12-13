@@ -1,0 +1,187 @@
+
+from flask import Flask, request, jsonify
+import sqlite3
+import hashlib
+import secrets
+from datetime import datetime
+
+app = Flask(__name__)
+
+DB = "messenger.db"
+
+def connect():
+    db = sqlite3.connect(DB)
+    db.row_factory = sqlite3.Row
+    return db
+
+def setup():
+    db = connect()
+
+    db.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        token TEXT
+    )
+    """)
+
+    db.execute("""
+    CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """)
+
+    db.commit()
+    db.close()
+
+setup()
+
+def get_user():
+    token = request.headers.get("Authorization", "")
+    if token.startswith("Bearer "):
+        token = token[7:]
+
+    db = connect()
+    user = db.execute(
+        "SELECT * FROM users WHERE token = ?",
+        (token,)
+    ).fetchone()
+    db.close()
+
+    return user
+
+@app.route("/")
+def home():
+    return jsonify({
+        "app": "App Nevis Messenger",
+        "status": "online"
+    })
+
+@app.route("/register", methods=["POST"])
+def register():
+    data = request.get_json(silent=True) or {}
+
+    username = data.get("username", "").strip()
+    password = data.get("password", "")
+
+    if len(username) < 3 or len(password) < 6:
+        return jsonify({"error": "اطلاعات نامعتبر است"}), 400
+
+    hashed = hashlib.sha256(
+        password.encode()
+    ).hexdigest()
+
+    token = secrets.token_urlsafe(32)
+
+    db = connect()
+
+    try:
+        db.execute(
+            "INSERT INTO users (username, password, token) VALUES (?, ?, ?)",
+            (username, hashed, token)
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        db.close()
+        return jsonify({"error": "این نام کاربری قبلاً ثبت شده"}), 409
+
+    db.close()
+
+    return jsonify({
+        "status": "success",
+        "username": username,
+        "token": token
+    })
+
+@app.route("/login", methods=["POST"])
+def login():
+    data = request.get_json(silent=True) or {}
+
+    username = data.get("username", "").strip()
+    password = data.get("password", "")
+
+    hashed = hashlib.sha256(
+        password.encode()
+    ).hexdigest()
+
+    db = connect()
+
+    user = db.execute(
+        "SELECT * FROM users WHERE username=? AND password=?",
+        (username, hashed)
+    ).fetchone()
+
+    if not user:
+        db.close()
+        return jsonify({"error": "نام کاربری یا رمز اشتباه است"}), 401
+
+    token = secrets.token_urlsafe(32)
+
+    db.execute(
+        "UPDATE users SET token=? WHERE id=?",
+        (token, user["id"])
+    )
+    db.commit()
+    db.close()
+
+    return jsonify({
+        "status": "success",
+        "username": username,
+        "token": token
+    })
+
+@app.route("/messages", methods=["GET"])
+def get_messages():
+    user = get_user()
+
+    if not user:
+        return jsonify({"error": "ابتدا وارد شوید"}), 401
+
+    db = connect()
+
+    messages = db.execute(
+        "SELECT username, message, created_at FROM messages ORDER BY id DESC LIMIT 100"
+    ).fetchall()
+
+    db.close()
+
+    return jsonify([
+        dict(message) for message in reversed(messages)
+    ])
+
+@app.route("/messages", methods=["POST"])
+def send_message():
+    user = get_user()
+
+    if not user:
+        return jsonify({"error": "ابتدا وارد شوید"}), 401
+
+    data = request.get_json(silent=True) or {}
+    message = data.get("message", "").strip()
+
+    if not message or len(message) > 2000:
+        return jsonify({"error": "متن پیام نامعتبر است"}), 400
+
+    db = connect()
+
+    db.execute(
+        "INSERT INTO messages (username, message, created_at) VALUES (?, ?, ?)",
+        (
+            user["username"],
+            message,
+            datetime.utcnow().isoformat()
+        )
+    )
+
+    db.commit()
+    db.close()
+
+    return jsonify({"status": "sent"})
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=10000)
+
